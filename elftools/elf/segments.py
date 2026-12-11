@@ -9,7 +9,7 @@
 from ..construct import CString
 from ..common.utils import struct_parse
 from .constants import SH_FLAGS
-from .notes import iter_notes
+from .notes import iter_notes, iter_note_events
 
 
 class Segment(object):
@@ -104,10 +104,22 @@ class NoteSegment(Segment):
         super(NoteSegment, self).__init__(header, stream)
         self.elffile = elffile
 
-    def iter_notes(self):
+    def iter_notes(self, errors=None):
 
         """ Yield all the notes in the segment.  Each result is a dictionary-
             like object with "n_name", "n_type", and "n_desc" fields, amongst
             others.
+
+            Damaged notes are skipped instead of aborting the iteration; when
+            ``errors`` is a list, each NoteParseError is appended in stream
+            order with its absolute error offset.
         """
-        return iter_notes(self.elffile, self['p_offset'], self['p_filesz'])
+        return iter_notes(self.elffile, self['p_offset'], self['p_filesz'],
+                          errors=errors)
+
+    def iter_note_events(self):
+        """ Yield NoteEvent(note, error) pairs for the segment's note stream,
+            including records for rejected (damaged) notes.
+        """
+        return iter_note_events(self.elffile, self['p_offset'],
+                                self['p_filesz'])

@@ -10,7 +10,7 @@ from ..common.exceptions import ELFCompressionError
 from ..common.utils import struct_parse, elf_assert, parse_cstring_from_stream
 from collections import defaultdict
 from .constants import SH_FLAGS
-from .notes import iter_notes
+from .notes import iter_notes, iter_note_events
 
 import zlib
 
@@ -247,12 +247,24 @@ class SUNWSyminfoTableSection(Section):
 class NoteSection(Section):
     """ ELF NOTE section. Knows how to parse notes.
     """
-    def iter_notes(self):
+    def iter_notes(self, errors=None):
         """ Yield all the notes in the section.  Each result is a dictionary-
             like object with "n_name", "n_type", and "n_desc" fields, amongst
             others.
+
+            Damaged notes are skipped instead of aborting the iteration; when
+            ``errors`` is a list, each elftools.elf.notes.NoteParseError is
+            appended in stream order, carrying the absolute error offset.
         """
-        return iter_notes(self.elffile, self['sh_offset'], self['sh_size'])
+        return iter_notes(self.elffile, self['sh_offset'], self['sh_size'],
+                          errors=errors)
+
+    def iter_note_events(self):
+        """ Yield NoteEvent(note, error) pairs for the section's note stream,
+            including records for rejected (damaged) notes.
+        """
+        return iter_note_events(self.elffile, self['sh_offset'],
+                                self['sh_size'])
 
 
 class StabSection(Section):
