@@ -1,6 +1,21 @@
 Changelog
 =========
 
++ Version 0.26 (unreleased)
+
+  - Version-aware symbol resolution on SymbolTableSection:
+    get_symbol_by_name() accepts an optional version filter, and
+    get_symbol_version() / iter_symbol_versions() expose the
+    SymbolVersion of each symbol (version name, hidden/non-default flag,
+    definition vs. undefined-dependency identity and the dependency's
+    source file). Default and hidden versions, as well as same-named
+    definitions and dependencies, are kept distinct instead of being
+    merged by name. Tables without a versym section keep their exact
+    historical behavior. A missing or corrupt version table entry only
+    affects the symbol being resolved: the first failure is retained via
+    get_version_resolution_error() while confirmed candidates and all
+    other symbols (and other ELF files) keep resolving.
+
 + Version 0.25 (2018.09.01)
 
   - Make parsing of SH_TYPE and PT_TYPE fields dependent on the machine

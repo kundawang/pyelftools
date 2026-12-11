@@ -6,7 +6,7 @@
 # Eli Bendersky (eliben@gmail.com)
 # This code is in the public domain
 #-------------------------------------------------------------------------------
-from ..common.exceptions import ELFCompressionError
+from ..common.exceptions import ELFCompressionError, ELFError
 from ..common.utils import struct_parse, elf_assert, parse_cstring_from_stream
 from collections import defaultdict
 from .constants import SH_FLAGS
@@ -152,6 +152,12 @@ class SymbolTableSection(Section):
         elf_assert(self['sh_size'] % self['sh_entsize'] == 0,
                 'Expected section size to be a multiple of entry size in section %r' % name)
         self._symbol_name_map = None
+        # Version-aware resolution state. Everything is local to this
+        # symbol table instance, so failures never leak to another symbol
+        # or to another ELF file.
+        self._version_resolver = None
+        self._version_resolver_loaded = False
+        self._version_error = None
 
     def num_symbols(self):
         """ Number of symbols in the table
@@ -171,9 +177,32 @@ class SymbolTableSection(Section):
         name = self.stringtable.get_string(entry['st_name'])
         return Symbol(entry, name)
 
-    def get_symbol_by_name(self, name):
-        """ Get a symbol(s) by name. Return None if no symbol by the given name
+    def get_symbol_by_name(self, name, version=None):
+        """ Get symbol(s) by name. Return None if no symbol by the given name
             exists.
+
+            When 'version' is None the lookup keeps its historical,
+            version-less behavior: every symbol with the given name is
+            returned, regardless of whether the file has version
+            information.
+
+            When 'version' is given, only symbols whose version matches
+            are returned; symbols with different versions - in particular
+            a default and a hidden (non-default) definition of the same
+            name, or a local definition and an undefined dependency whose
+            versions share a name string - are never merged. 'version'
+            accepts:
+            - a SymbolVersion object (identity comparison: same version
+              index, hidden flag and definition/dependency source),
+            - a version name string (e.g. 'GLIBC_2.2.5'),
+            - the raw integer versym value as stored in the file (the
+              hidden bit is significant, e.g. 4 vs 0x8004).
+
+            A missing or corrupt version table entry for one symbol is
+            isolated: that symbol is skipped and the first failure is
+            retained for inspection via get_version_resolution_error(),
+            while confirmed candidates are still returned and other
+            symbols keep resolving normally.
         """
         # The first time this method is called, construct a name to number
         # mapping
@@ -183,13 +212,108 @@ class SymbolTableSection(Section):
             for i, sym in enumerate(self.iter_symbols()):
                 self._symbol_name_map[sym.name].append(i)
         symnums = self._symbol_name_map.get(name)
-        return [self.get_symbol(i) for i in symnums] if symnums else None
+        if not symnums:
+            return None
+
+        if version is None:
+            return [self.get_symbol(i) for i in symnums]
+
+        matches = []
+        for nsym in symnums:
+            try:
+                symver = self.get_symbol_version(nsym)
+            except ELFError:
+                # Isolated failure: recorded by get_symbol_version, the
+                # remaining candidates are still examined.
+                continue
+            if symver is not None and self._version_matches(symver, version):
+                matches.append(self.get_symbol(nsym))
+        return matches if matches else None
 
     def iter_symbols(self):
         """ Yield all the symbols in the table
         """
         for i in range(self.num_symbols()):
             yield self.get_symbol(i)
+
+    def get_symbol_version(self, nsym):
+        """ Get the version information (SymbolVersion) of the symbol at
+            index #nsym.
+
+            Return None when the ELF file has no versym section
+            associated with this symbol table, or when the versym table
+            has no entry for this symbol - such symbols simply have no
+            version, preserving the historical version-less behavior.
+
+            Raise ELFError when a versym entry exists but the referenced
+            version definition/dependency is missing or corrupt. The
+            first such failure is retained on this section and can be
+            inspected with get_version_resolution_error(); the failure is
+            local to this symbol and never affects other symbols.
+        """
+        resolver = self._get_version_resolver()
+        if resolver is None:
+            return None
+        try:
+            return resolver.resolve(nsym)
+        except ELFError as error:
+            if self._version_error is None:
+                self._version_error = (nsym, error)
+            raise
+
+    def iter_symbol_versions(self):
+        """ Yield (symbol index, Symbol, SymbolVersion) triples for every
+            symbol of the table.
+
+            SymbolVersion is None for symbols without version
+            information. Symbols whose version cannot be resolved because
+            of a corrupt version table are skipped rather than aborting
+            the iteration; the first failure is available through
+            get_version_resolution_error() and the exact failure can be
+            obtained on demand from get_symbol_version().
+        """
+        for nsym in range(self.num_symbols()):
+            try:
+                symver = self.get_symbol_version(nsym)
+            except ELFError:
+                continue
+            yield nsym, self.get_symbol(nsym), symver
+
+    def get_version_resolution_error(self):
+        """ Return the first (symbol index, ELFError) pair recorded while
+            resolving versions for this table, or None when no
+            resolution has failed.
+        """
+        return self._version_error
+
+    def _get_version_resolver(self):
+        """ Lazily build (once) the SymbolVersionResolver associated with
+            this table, or None when no versym section references it.
+        """
+        if not self._version_resolver_loaded:
+            # Imported lazily to avoid an import cycle: gnuversions
+            # imports section classes from this module.
+            from .gnuversions import build_symbol_version_resolver
+            self._version_resolver = build_symbol_version_resolver(self)
+            self._version_resolver_loaded = True
+        return self._version_resolver
+
+    @staticmethod
+    def _version_matches(symver, version):
+        """ Whether a resolved SymbolVersion satisfies a lookup criterion.
+        """
+        # Imported lazily for the same import-cycle reason as above.
+        from .gnuversions import SymbolVersion
+
+        if isinstance(version, SymbolVersion):
+            # Full identity: same index, hidden flag and source.
+            return version == symver
+        if isinstance(version, str):
+            # Version name strings may collide across distinct entries;
+            # callers needing source identity should pass a SymbolVersion.
+            return symver.name == version
+        # Raw versym integer: the hidden bit is part of the identity.
+        return symver.raw_index == version
 
 
 class Symbol(object):

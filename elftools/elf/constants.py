@@ -123,4 +123,15 @@ class SUNW_SYMINFO_FLAGS(object):
 class VER_FLAGS(object):
     VER_FLG_BASE=0x1
     VER_FLG_WEAK=0x2
-    VER_FLG_INFO=0x4 
+    VER_FLG_INFO=0x4
+
+class VERSYM(object):
+    # Constants for the SHT_GNU_versym section. Each entry is a 16-bit
+    # index into the version definition / version needed tables.
+    # Bit 15 marks a hidden (non-default) version definition.
+    VER_NDX_LOCAL=0
+    VER_NDX_GLOBAL=1
+    VER_NDX_HIDDEN=0x8000
+    VER_NDX_MASK=0x7fff
+    VER_NDX_LORESERVE=0xff00
+    VER_NDX_ELIMINATE=0xff01
