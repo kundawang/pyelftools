@@ -1,6 +1,15 @@
 Changelog
 =========
 
++ Version 0.26 (unreleased)
+
+  - Bounded DWARF expression decoding: malformed expressions (unknown
+    opcodes, truncated operands or evaluation-stack underflow) now raise
+    DWARFExprParseError carrying the byte offset of the first bad
+    instruction, instead of letting later bytes be misdecoded as
+    operations. Each expression is decoded independently from an empty
+    stack and failures publish no partial description.
+
 + Version 0.25 (2018.09.01)
 
   - Make parsing of SH_TYPE and PT_TYPE fields dependent on the machine

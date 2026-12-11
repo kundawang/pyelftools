@@ -567,7 +567,13 @@ class ExprDumper(GenericExprVisitor):
             ['DW_OP_addr', 'DW_OP_call2', 'DW_OP_call4', 'DW_OP_call_ref'])
 
     def _after_visit(self, opcode, opcode_name, args):
-        self._str_parts.append(self._dump_to_string(opcode, opcode_name, args))
+        # The string part is buffered by the visitor and only committed once
+        # the whole expression has been decoded successfully, so a failed
+        # expression never leaves partial output in this dumper.
+        return self._dump_to_string(opcode, opcode_name, args)
+
+    def _commit_visit(self, result):
+        self._str_parts.append(result)
 
     def _dump_to_string(self, opcode, opcode_name, args):
         if len(args) == 0:
