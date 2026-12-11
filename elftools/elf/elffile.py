@@ -22,6 +22,7 @@ from ..common.py3compat import BytesIO
 from ..common.exceptions import ELFError
 from ..common.utils import struct_parse, elf_assert
 from .structs import ELFStructs
+from .constants import SHN_INDICES
 from .sections import (
         Section, StringTableSection, SymbolTableSection,
         SUNWSyminfoTableSection, NullSection, NoteSection,
@@ -78,13 +79,34 @@ class ELFFile(object):
         self.stream.seek(0)
         self.e_ident_raw = self.stream.read(16)
 
+        # Cached header of section #0. It holds the real section count
+        # (sh_size, when e_shnum is 0 with a section table present) and the
+        # section-name string-table index (sh_link, when e_shstrndx carries
+        # the SHN_XINDEX escape value). The cache is only populated after a
+        # successful parse, so a failed read never publishes a guessed entry
+        # and the same object can retry reading once the stream has been
+        # fixed.
+        self._section_zero = None
         self._file_stringtable_section = self._get_file_stringtable()
         self._section_name_map = None
 
     def num_sections(self):
-        """ Number of sections in the file
+        """ Number of sections in the file.
+
+            When the ELF header's e_shnum is 0 while a section header table
+            exists (e_shoff != 0), the actual section count doesn't fit in
+            the 16-bit header field and is found in the sh_size field of
+            section #0 (per the gABI extended section numbering rule). When
+            no section header table exists at all (e_shnum == 0 and
+            e_shoff == 0), the count is genuinely zero.
+
+            This is the single count used by the section table cursor and by
+            name lookups, so all three agree on the same extended count.
         """
-        return self['e_shnum']
+        e_shnum = self['e_shnum']
+        if e_shnum == 0 and self['e_shoff'] != 0:
+            return self._get_section_zero_header()['sh_size']
+        return e_shnum
 
     def get_section(self, n):
         """ Get the section at index #n from the file (Section object or a
@@ -98,12 +120,16 @@ class ELFFile(object):
             section exists.
         """
         # The first time this method is called, construct a name to number
-        # mapping
+        # mapping. Build it in a local mapping so that an exception raised by
+        # a bad section never leaves a partial (guessed) mapping behind: on
+        # failure self._section_name_map stays None and the next call retries
+        # the whole walk from index 0.
         #
         if self._section_name_map is None:
-            self._section_name_map = {}
+            section_name_map = {}
             for i, sec in enumerate(self.iter_sections()):
-                self._section_name_map[sec.name] = i
+                section_name_map[sec.name] = i
+            self._section_name_map = section_name_map
         secnum = self._section_name_map.get(name, None)
         return None if secnum is None else self.get_section(secnum)
 
@@ -460,18 +486,48 @@ class ELFFile(object):
             return Segment(segment_header, self.stream)
 
     def _get_section_header(self, n):
-        """ Find the header of section #n, parse it and return the struct
+        """ Find the header of section #n, parse it and return the struct.
+
+            The header is always read from its computed file offset, so no
+            cursor state is kept between calls: a bad entry raises an error
+            instead of shifting the indices of later sections, and retrying
+            after the stream is fixed resumes from the same deterministic
+            position.
         """
         return struct_parse(
             self.structs.Elf_Shdr,
             self.stream,
             stream_pos=self._section_offset(n))
 
+    def _get_section_zero_header(self):
+        """ Return the parsed header of section #0, parsing and caching it on
+            first use. Section #0 is the anchor for the extended section
+            count (sh_size) and the extended section-name string-table index
+            (sh_link).
+
+            A parse failure is never cached. The file must contain a section
+            header table (e_shoff != 0) for this method to be valid; calling
+            it without one is an ELF error rather than a silently fabricated
+            zero offset.
+        """
+        if self._section_zero is None:
+            elf_assert(
+                self['e_shoff'] != 0,
+                'Extended section index used but the file has no section '
+                'header table (e_shoff is 0)')
+            self._section_zero = self._get_section_header(0)
+        return self._section_zero
+
     def _get_section_name(self, section_header):
         """ Given a section header, find this section's name in the file's
             string table
         """
         name_offset = section_header['sh_name']
+        if self._file_stringtable_section is None:
+            # No section-name string table exists (e_shstrndx == SHN_UNDEF),
+            # so no section can carry a name. The null section is the only
+            # expected caller here.
+            return ''
         return self._file_stringtable_section.get_string(name_offset)
 
     def _make_section(self, section_header):
@@ -566,9 +622,21 @@ class ELFFile(object):
             stream_pos=self._segment_offset(n))
 
     def _get_file_stringtable(self):
-        """ Find the file's string table section
+        """ Find the file's section-name string table section, or None if the
+            file has no section-name string table (e_shstrndx == SHN_UNDEF).
+
+            When e_shstrndx holds the SHN_XINDEX escape value, the real index
+            is found in the sh_link field of section #0. A missing section
+            header table in that case is an ELF error - the illegal offset is
+            never converted into a zero index that would silently point at
+            the null section.
         """
         stringtable_section_num = self['e_shstrndx']
+        if stringtable_section_num == SHN_INDICES.SHN_UNDEF:
+            return None
+        if stringtable_section_num == SHN_INDICES.SHN_XINDEX:
+            stringtable_section_num = \
+                self._get_section_zero_header()['sh_link']
         return StringTableSection(
                 header=self._get_section_header(stringtable_section_num),
                 name='',
