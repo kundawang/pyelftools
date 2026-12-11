@@ -6,7 +6,7 @@
 # Eli Bendersky (eliben@gmail.com)
 # This code is in the public domain
 #-------------------------------------------------------------------------------
-from ..common.exceptions import ELFCompressionError
+from ..common.exceptions import ELFCompressionError, ELFParseError
 from ..common.utils import struct_parse, elf_assert, parse_cstring_from_stream
 from collections import defaultdict
 from .constants import SH_FLAGS
@@ -143,6 +143,23 @@ class StringTableSection(Section):
 class SymbolTableSection(Section):
     """ ELF symbol table section. Has an associated StringTableSection that's
         passed in the constructor.
+
+        Enumeration preserves the identity of every table entry: the symbols
+        yielded by :meth:`iter_symbols` (and returned by :meth:`get_symbol`)
+        carry their zero-based table index in ``Symbol.index`` and are emitted
+        in the original file order, so equal names, aliases and symbols that
+        share an address never collapse into one mapping entry.
+
+        Symbol names are decoded per entry. A name whose bytes are not valid
+        UTF-8 (or that cannot be read as a NUL-terminated string) only affects
+        that one symbol: the symbol is still yielded at its original index with
+        its entry fields intact, while ``Symbol.name_error`` and
+        ``Symbol.name_bytes`` expose the failure and the exact bytes. The
+        outcome of each index is resolved at most once and memoized on this
+        section; later enumeration and retries reuse the recorded, confirmed
+        result instead of re-decoding or overwriting it with a guessed name.
+        All state lives on the section instance, so it never leaks to another
+        symbol table or another ELF file.
     """
     def __init__(self, header, name, elffile, stringtable):
         super(SymbolTableSection, self).__init__(header, name, elffile)
@@ -151,7 +168,17 @@ class SymbolTableSection(Section):
                 'Expected entry size of section %r to be > 0' % name)
         elf_assert(self['sh_size'] % self['sh_entsize'] == 0,
                 'Expected section size to be a multiple of entry size in section %r' % name)
+        # Name to the *list* of indices carrying that confirmed name. The
+        # value is always a list, so duplicate definitions, aliases and
+        # repeated names at different indices are all retained. Symbols with
+        # an unconfirmed (bad) name are never inserted under a guessed key.
         self._symbol_name_map = None
+        # index -> (display_name, name_bytes, name_error). One resolution
+        # record per table index; records are append-only and never replaced.
+        self._name_records = {}
+        # (index, error) of the first bad name encountered, smallest index
+        # wins even if a later index was resolved first by a direct get_symbol.
+        self._first_name_error = None
 
     def num_symbols(self):
         """ Number of symbols in the table
@@ -160,36 +187,151 @@ class SymbolTableSection(Section):
 
     def get_symbol(self, n):
         """ Get the symbol at index #n from the table (Symbol object)
+
+        The returned symbol has ``index`` set to *n*. Name decoding failures
+        are attached to the symbol (``name_error``/``name_bytes``) rather than
+        raised, so a bad name at one index does not prevent reading the rest
+        of the table.
         """
+        num = self.num_symbols()
+        if n < 0 or n >= num:
+            raise ELFParseError(
+                'Symbol index %r out of range for section %r that has %d '
+                'symbol%s' % (n, self.name, num, '' if num == 1 else 's'))
         # Grab the symbol's entry from the stream
         entry_offset = self['sh_offset'] + n * self['sh_entsize']
         entry = struct_parse(
             self.structs.Elf_Sym,
             self.stream,
             stream_pos=entry_offset)
-        # Find the symbol name in the associated string table
-        name = self.stringtable.get_string(entry['st_name'])
-        return Symbol(entry, name)
+        # Resolve the symbol name in the associated string table. The record
+        # is memoized by index, so repeated calls/retries see the same result.
+        name, name_bytes, name_error = self._resolve_name(entry['st_name'], n)
+        return Symbol(entry, name, index=n,
+                     name_bytes=name_bytes, name_error=name_error)
 
     def get_symbol_by_name(self, name):
         """ Get a symbol(s) by name. Return None if no symbol by the given name
             exists.
+
+        Every symbol whose name was confirmed by strict UTF-8 decoding and
+        equals *name* is returned, in original file order; each result keeps
+        its table index in ``Symbol.index``. In particular, repeated names
+        (multiple definitions) and the empty name are returned as separate
+        candidates - they are never merged into a single symbol. A symbol
+        with a bad name is not reachable through this lookup because it has no
+        confirmed name.
         """
         # The first time this method is called, construct a name to number
-        # mapping
-        #
+        # mapping. The map build runs through the same per-index path as
+        # enumeration, so a bad name cannot abort or partially poison it.
         if self._symbol_name_map is None:
-            self._symbol_name_map = defaultdict(list)
-            for i, sym in enumerate(self.iter_symbols()):
-                self._symbol_name_map[sym.name].append(i)
+            self._symbol_name_map = self._build_name_map()
         symnums = self._symbol_name_map.get(name)
         return [self.get_symbol(i) for i in symnums] if symnums else None
 
+    def get_first_symbol_by_name(self, name):
+        """ Convenience entry returning the first (lowest-index) symbol with
+            the given confirmed name, or None when there is no such symbol.
+
+        This is a thin wrapper around :meth:`get_symbol_by_name`; it uses the
+        same index-preserving mapping and does not advance or consume the
+        :meth:`iter_symbols` generator, so calling it - even repeatedly and
+        interleaved with enumeration - cannot change enumeration identity or
+        order.
+        """
+        symbols = self.get_symbol_by_name(name)
+        return symbols[0] if symbols else None
+
+    def first_name_error(self):
+        """ Return the ``(index, error)`` pair for the first symbol name that
+            could not be decoded, or None when all names are valid.
+
+        The first failure is retained for the lifetime of this section object;
+        later enumeration and retries do not clear or overwrite it.
+        """
+        return self._first_name_error
+
     def iter_symbols(self):
-        """ Yield all the symbols in the table
+        """ Yield all the symbols in the table, in original file order.
+
+        Each yielded :class:`Symbol` carries its table index in ``index``.
+        A bad name is reported on that symbol via ``name_error`` and does not
+        interrupt the iteration.
         """
         for i in range(self.num_symbols()):
             yield self.get_symbol(i)
+
+    def iter_symbols_with_index(self):
+        """ Yield ``(index, symbol)`` pairs for every symbol, in file order.
+
+        This is the explicit index-identity form of :meth:`iter_symbols`; the
+        index is the symbol's position in the independent symbol table and is
+        identical to ``symbol.index``.
+        """
+        for symbol in self.iter_symbols():
+            yield symbol.index, symbol
+
+    def _build_name_map(self):
+        """ Build the confirmed-name -> [indices] mapping in file order.
+
+        Returns a fresh mapping; the caller publishes it only after the full
+        scan succeeds, so a failure mid-scan leaves the previous state (or
+        None) intact and a retry starts from a clean build.
+        """
+        name_map = defaultdict(list)
+        for i in range(self.num_symbols()):
+            symbol = self.get_symbol(i)
+            if symbol.name_error is None:
+                name_map[symbol.name].append(i)
+        return name_map
+
+    def _resolve_name(self, st_name, index):
+        """ Resolve the name of symbol *index* at string-table offset
+            *st_name*.
+
+        Returns a ``(display_name, name_bytes, name_error)`` record. The record
+        is cached per index and never recomputed: a valid name is the exact
+        decoded string, while a bad name keeps its raw bytes and decode error
+        and gets a deterministic replacement rendering for display only - no
+        guessed name is ever committed.
+        """
+        if index in self._name_records:
+            return self._name_records[index]
+
+        raw = parse_cstring_from_stream(
+            self.stringtable.stream,
+            self.stringtable['sh_offset'] + st_name)
+
+        name_error = None
+        if raw is None:
+            # No NUL terminator was found before the stream ended (an
+            # out-of-table offset or a truncated string). Keep the historical
+            # empty-string display behavior, but record the item as bad rather
+            # than inventing a name for it.
+            display_name = ''
+            name_bytes = None
+            name_error = ELFParseError(
+                'Symbol at index %d (st_name=%d) in section %r has a name '
+                'that is not NUL-terminated in its string table'
+                % (index, st_name, self.name))
+        else:
+            name_bytes = raw
+            try:
+                display_name = raw.decode('utf-8')
+            except UnicodeDecodeError as exc:
+                name_error = exc
+                # Lossy rendering for callers that only want a str; the
+                # authoritative bytes/error stay on the Symbol.
+                display_name = raw.decode('utf-8', errors='replace')
+
+        record = (display_name, name_bytes, name_error)
+        self._name_records[index] = record
+        if name_error is not None:
+            first = self._first_name_error
+            if first is None or index < first[0]:
+                self._first_name_error = (index, name_error)
+        return record
 
 
 class Symbol(object):
@@ -198,15 +340,38 @@ class Symbol(object):
 
         Similarly to Section objects, allows dictionary-like access to the
         symbol entry.
+
+        For symbols from :class:`SymbolTableSection`, ``index`` is the symbol's
+        zero-based index in that table and is stable across repeated
+        enumerations. ``name_bytes`` is the exact raw name bytes (without the
+        terminating NUL) and ``name_error`` is non-None when the name could not
+        be decoded as UTF-8; in that case ``name`` is a replacement-decoded
+        display string and :attr:`bad_name` is True.
     """
-    def __init__(self, entry, name):
+    def __init__(self, entry, name, index=None, name_bytes=None,
+                 name_error=None):
         self.entry = entry
         self.name = name
+        self.index = index
+        self.name_bytes = name_bytes
+        self.name_error = name_error
+
+    @property
+    def bad_name(self):
+        """ True if this symbol's name bytes failed strict decoding.
+        """
+        return self.name_error is not None
 
     def __getitem__(self, name):
         """ Implement dict-like access to entries
         """
         return self.entry[name]
+
+    def __repr__(self):
+        value = self.entry.get('st_value') if hasattr(self.entry, 'get') else None
+        return '<Symbol index=%r name=%r value=%#x>' % (
+            self.index, self.name, value if value is not None else 0)
+
 
 
 class SUNWSyminfoTableSection(Section):

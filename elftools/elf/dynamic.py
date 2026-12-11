@@ -324,4 +324,6 @@ class DynamicSegment(Segment, Dynamic):
             symbol = struct_parse(self.elfstructs.Elf_Sym, self._stream,
                                   i * symbol_size + tab_offset)
             symbol_name = string_table.get_string(symbol['st_name'])
-            yield Symbol(symbol, symbol_name)
+            # Preserve the symbol's index within DT_SYMTAB, matching
+            # SymbolTableSection.Symbol.index.
+            yield Symbol(symbol, symbol_name, index=i)

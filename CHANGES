@@ -1,6 +1,24 @@
 Changelog
 =========
 
++ Version 0.27 (unreleased)
+
+  - Index-preserving symbol enumeration: every Symbol returned by
+    SymbolTableSection.get_symbol()/iter_symbols()/get_symbol_by_name() now
+    carries its zero-based table index in Symbol.index, and
+    iter_symbols_with_index() yields (index, symbol) pairs in original file
+    order. Duplicate names, same-address aliases and empty names are kept as
+    separate candidates instead of being collapsed by a name/address map.
+    Symbol names that are not valid UTF-8 (or are unterminated) no longer
+    abort enumeration: the affected symbol is still yielded at its index with
+    its entry fields intact, and Symbol.name_bytes/Symbol.name_error expose
+    the exact bytes and failure. Name resolution is memoized per index on the
+    section, so repeated enumeration and retries stay stable and never
+    overwrite a confirmed record or publish a guessed name; state is local to
+    the section instance. get_symbol_by_name() keeps returning all matching
+    candidates (or None), and the new get_first_symbol_by_name() convenience
+    uses the same identity-preserving path without affecting enumeration.
+
 + Version 0.26 (2019.12.05)
 
   - Call relocation for ARM v3 (#194)
